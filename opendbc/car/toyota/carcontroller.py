@@ -196,7 +196,12 @@ class CarController(CarControllerBase):
         # internal PCM gas command can get stuck unwinding from negative accel so we apply a generous rate limit
         pcm_accel_cmd = actuators.accel
         if CC.longActive:
-          pcm_accel_cmd = rate_limit(pcm_accel_cmd, self.prev_accel, ACCEL_WINDDOWN_LIMIT, ACCEL_WINDUP_LIMIT)
+          windup_limit = ACCEL_WINDUP_LIMIT
+          if self.CP.flags & ToyotaFlags.SDSU and self.prev_accel < 0.0 and actuators.accel >= 0.0:
+            # Unwind negative brake hold (-2.0 -> 0.0) at comma's original 0.5 m/s^2/frame
+            # (#1279: 0.12s instead of 0.50s) without stepping positive faster than ACCEL_WINDUP_LIMIT.
+            windup_limit = min(0.5, -self.prev_accel + ACCEL_WINDUP_LIMIT)
+          pcm_accel_cmd = rate_limit(pcm_accel_cmd, self.prev_accel, ACCEL_WINDDOWN_LIMIT, windup_limit)
         self.prev_accel = pcm_accel_cmd
 
         # calculate amount of acceleration PCM should apply to reach target, given pitch.
@@ -223,6 +228,12 @@ class CarController(CarControllerBase):
           # constantly slowly unwind integral to recover from large temporary errors
           self.long_pid.i -= ACCEL_PID_UNWIND * float(np.sign(self.long_pid.i))
 
+          # Prevent PID windup while stationary during standstill launch and clear
+          # stale negative braking integral once launching from a full stop.
+          launching_standstill = CS.out.standstill and not stopping
+          if launching_standstill and actuators.accel > 0:
+            self.long_pid.i = max(self.long_pid.i, 0.0)
+
           error_future = pcm_accel_cmd - a_ego_future
 
           if not stopping:
@@ -235,17 +246,29 @@ class CarController(CarControllerBase):
           pcm_accel_cmd = self.long_pid.update(error_future,
                                                speed=CS.out.vEgo,
                                                feedforward=pcm_accel_cmd,
-                                               freeze_integrator=actuators.longControlState != LongCtrlState.pid)
+                                               freeze_integrator=actuators.longControlState != LongCtrlState.pid or launching_standstill)
         else:
           self.long_pid.reset()
 
         # Along with rate limiting positive jerk above, this greatly improves gas response time
         # Consider the net acceleration request that the PCM should be applying (pitch included)
         net_acceleration_request_min = min(actuators.accel + accel_due_to_pitch, net_acceleration_request)
-        if net_acceleration_request_min < 0.2 or stopping or not CC.longActive:
-          self.permit_braking = True
-        elif net_acceleration_request_min > 0.3:
-          self.permit_braking = False
+        if self.CP.flags & ToyotaFlags.SDSU:
+          # TSS-P brake ECUs clamp ~1500-2000 N of friction brakes whenever PERMIT_BRAKING is set,
+          # even at small positive ACCEL_CMD, blocking electric hybrid creep (including on slight
+          # <1-2 deg nose-down pitch). At creep speeds (<2 m/s), gate PERMIT_BRAKING directly on
+          # the signed accel command (< 0 = brake, > 0 = release); above 2 m/s keep downhill pitch.
+          permit_req = min(actuators.accel, pcm_accel_cmd) if CS.out.vEgo < 2.0 else net_acceleration_request_min
+          permit_off = 0.0 if CS.out.vEgo < 2.0 else 0.05
+          if permit_req < 0.0 or stopping or not CC.longActive:
+            self.permit_braking = True
+          elif permit_req > permit_off:
+            self.permit_braking = False
+        else:
+          if net_acceleration_request_min < 0.2 or stopping or not CC.longActive:
+            self.permit_braking = True
+          elif net_acceleration_request_min > 0.3:
+            self.permit_braking = False
 
         pcm_accel_cmd = float(np.clip(pcm_accel_cmd, self.params.ACCEL_MIN, self.params.ACCEL_MAX))
 
