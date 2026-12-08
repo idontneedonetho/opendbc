@@ -115,10 +115,10 @@ class TestToyotaSwappedTSS2Rack(unittest.TestCase):
     return [CarParams.CarFw(ecu="eps", fwVersion=fw, address=0x7a1, subAddress=0)]
 
   def test_swapped_rack_supported(self):
-    # No dashcam gate, treated like a native TSS2 EPS: no delay bump, no deadzone
+    # No dashcam gate; manual delay bump (lagd fallback 0.55 s), no deadzone
     CP = CarInterface.get_params(CAR.TOYOTA_PRIUS, self.empty_fp, self.eps_car_fw(self.TSS2_RACK_FW), False, False, False)
     assert not CP.dashcamOnly
-    self.assertAlmostEqual(CP.steerActuatorDelay, 0.12)
+    self.assertAlmostEqual(CP.steerActuatorDelay, 0.35)
     self.assertAlmostEqual(CP.lateralTuning.torque.steeringAngleDeadzoneDeg, 0.0)
     # Measured steerRatio (15.86) and EPS_SCALE (54)
     self.assertAlmostEqual(CP.steerRatio, 15.86, places=2)

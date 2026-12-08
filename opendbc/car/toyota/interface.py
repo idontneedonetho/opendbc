@@ -73,6 +73,11 @@ class CarInterface(CarInterfaceBase):
           CarInterfaceBase.configure_torque_tune(candidate, ret.lateralTuning, steering_angle_deadzone_deg=0.2)
 
       if swapped_tss2_rack:
+        # Manual steering delay: lagd's uncalibrated fallback is
+        # steerActuatorDelay + 0.2 = 0.55 s, matching the measured steering
+        # system delay (~0.53-0.56 s). Auto-tune never converges on city
+        # driving (validBlocks stalls at 2/5), so pin it here.
+        ret.steerActuatorDelay = 0.35
         # Use native TOYOTA_PRIUS_TSS2 lateral torque parameters (latAccelFactor,
         # friction, maxLateralAccel) to match the stiffer TSS2 steering rack.
         tss2 = get_torque_params()['TOYOTA_PRIUS_TSS2']
