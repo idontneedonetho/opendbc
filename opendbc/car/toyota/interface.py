@@ -22,9 +22,11 @@ class CarInterface(CarInterfaceBase):
     ret = super().update(can_packets)
     guard = self.CS.lta_guard
     if guard is not None:
-      cp = self.can_parsers[Bus.pt]
-      now = can_packets[-1][0] if can_packets else 0
-      guard.observe(now, cp.ts_nanos["EPS_STATUS"]["LTA_STATE"], cp.vl_all["EPS_STATUS"]["LTA_STATE"], ret.canValid)
+      if can_packets:
+        cp = self.can_parsers[Bus.pt]
+        guard.observe(can_packets[-1][0], cp.ts_nanos["EPS_STATUS"]["LTA_STATE"], cp.vl_all["EPS_STATUS"]["LTA_STATE"], ret.canValid)
+      elif not ret.canValid:
+        guard.invalidate()
       # Reuse immediate steerUnavailable + no-entry. Latched until interface recreation.
       if guard.failed:
         ret.steerFaultPermanent = True

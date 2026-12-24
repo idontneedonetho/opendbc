@@ -80,10 +80,11 @@ class CarController(CarControllerBase):
     stopping = actuators.longControlState == LongCtrlState.stopping
     hud_control = CC.hudControl
     pcm_cancel_cmd = CC.cruiseControl.cancel
-    steering_enabled = CC.latActive
+    lat_active = CC.latActive and abs(CS.out.steeringTorque) < MAX_USER_TORQUE
+    full_torque_condition = (abs(CS.out.steeringTorqueEps) < self.params.STEER_MAX and
+                             abs(CS.out.steeringTorque) < self.params.MAX_LTA_DRIVER_TORQUE_ALLOWANCE)
     if CS.lta_guard is not None:
-      steering_enabled = CS.lta_guard.allow(CC.latActive, now_nanos)
-    lat_active = steering_enabled and abs(CS.out.steeringTorque) < MAX_USER_TORQUE
+      lat_active = CS.lta_guard.allow(lat_active, now_nanos, full_torque_condition)
 
     if len(CC.orientationNED) == 3:
       self.pitch.update(CC.orientationNED[1])
@@ -127,7 +128,7 @@ class CarController(CarControllerBase):
         # Angular rate limit based on speed
         self.last_angle = apply_std_steer_angle_limits(apply_angle, self.last_angle, CS.out.vEgoRaw,
                                                        CS.out.steeringAngleDeg + CS.out.steeringAngleOffsetDeg,
-                                                       steering_enabled, self.params.ANGLE_LIMITS)
+                                                       lat_active, self.params.ANGLE_LIMITS)
 
     self.last_torque = apply_torque
 
@@ -146,16 +147,12 @@ class CarController(CarControllerBase):
     can_sends.append(steer_command)
 
     # STEERING_LTA does not seem to allow more rate by sending faster, and may wind up easier
-    # Gate on steerControlType (set by ANGLE_CONTROL), not the TSS2 flag: some
-    # TSS-P DBC cars (e.g. Prius with swapped TSS2 rack) run angle control
-    # without the TSS2 flag, which radar_interface uses for message ranges.
-    if self.frame % 2 == 0 and self.CP.steerControlType == SteerControlType.angle:
+    # Also send on ANGLE_CONTROL without TSS2 (e.g. TSS-P Prius with swapped TSS2 rack),
+    # while keeping stock inactive STEERING_LTA on native TSS2 torque cars.
+    if self.frame % 2 == 0 and (self.CP.flags & ToyotaFlags.TSS2 or self.CP.steerControlType == SteerControlType.angle):
       lta_active = lat_active and self.CP.steerControlType == SteerControlType.angle
       # cut steering torque with TORQUE_WIND_DOWN when either EPS torque or driver torque is above
       # the threshold, to limit max lateral acceleration and for driver torque blending respectively.
-      full_torque_condition = (abs(CS.out.steeringTorqueEps) < self.params.STEER_MAX and
-                               abs(CS.out.steeringTorque) < self.params.MAX_LTA_DRIVER_TORQUE_ALLOWANCE)
-
       # TORQUE_WIND_DOWN at 0 ramps down torque at roughly the max down rate of 1500 units/sec
       torque_wind_down = 100 if lta_active and full_torque_condition else 0
       can_sends.append(toyotacan.create_lta_steer_command(self.packer, self.CP.steerControlType, self.last_angle,
