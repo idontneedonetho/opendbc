@@ -5,6 +5,7 @@ from opendbc.car import Bus, DT_CTRL, create_button_events, structs
 from opendbc.car.common.conversions import Conversions as CV
 from opendbc.car.common.filter_simple import FirstOrderFilter
 from opendbc.car.interfaces import CarStateBase
+from opendbc.car.toyota.prius_lta_guard import PriusLtaGuard
 from opendbc.car.toyota.sdsu import SDSU
 from opendbc.car.toyota.values import ToyotaFlags, CAR, DBC, STEER_THRESHOLD, EPS_SCALE
 
@@ -53,6 +54,7 @@ class CarState(CarStateBase):
     self.secoc_synchronization = None
 
     self.sdsu = SDSU(CP.flags)
+    self.lta_guard = PriusLtaGuard() if CP.carFingerprint == CAR.TOYOTA_PRIUS and CP.steerControlType == SteerControlType.angle else None
 
   def update(self, can_parsers) -> structs.CarState:
     cp = can_parsers[Bus.pt]

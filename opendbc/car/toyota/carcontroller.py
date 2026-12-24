@@ -80,7 +80,10 @@ class CarController(CarControllerBase):
     stopping = actuators.longControlState == LongCtrlState.stopping
     hud_control = CC.hudControl
     pcm_cancel_cmd = CC.cruiseControl.cancel
-    lat_active = CC.latActive and abs(CS.out.steeringTorque) < MAX_USER_TORQUE
+    steering_enabled = CC.latActive
+    if CS.lta_guard is not None:
+      steering_enabled = CS.lta_guard.allow(CC.latActive, now_nanos)
+    lat_active = steering_enabled and abs(CS.out.steeringTorque) < MAX_USER_TORQUE
 
     if len(CC.orientationNED) == 3:
       self.pitch.update(CC.orientationNED[1])
@@ -124,7 +127,7 @@ class CarController(CarControllerBase):
         # Angular rate limit based on speed
         self.last_angle = apply_std_steer_angle_limits(apply_angle, self.last_angle, CS.out.vEgoRaw,
                                                        CS.out.steeringAngleDeg + CS.out.steeringAngleOffsetDeg,
-                                                       CC.latActive, self.params.ANGLE_LIMITS)
+                                                       steering_enabled, self.params.ANGLE_LIMITS)
 
     self.last_torque = apply_torque
 
@@ -156,7 +159,10 @@ class CarController(CarControllerBase):
       # TORQUE_WIND_DOWN at 0 ramps down torque at roughly the max down rate of 1500 units/sec
       torque_wind_down = 100 if lta_active and full_torque_condition else 0
       can_sends.append(toyotacan.create_lta_steer_command(self.packer, self.CP.steerControlType, self.last_angle,
-                                                          lta_active, self.frame // 2, torque_wind_down))
+                                                          lta_active, self.frame // 2, torque_wind_down,
+                                                          # Matching 2021-22 Prius TSS 2.0 factory captures use 3,
+                                                          # not the 1 used by the TSS 2.5 angle path.
+                                                          3 if self.CP.carFingerprint == CAR.TOYOTA_PRIUS else None))
 
       if self.CP.flags & ToyotaFlags.SECOC.value:
         lta_steer_2 = toyotacan.create_lta_steer_command_2(self.packer, self.frame // 2)

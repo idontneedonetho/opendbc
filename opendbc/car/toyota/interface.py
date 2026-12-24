@@ -18,6 +18,18 @@ class CarInterface(CarInterfaceBase):
 
   DRIVABLE_GEARS = (structs.CarState.GearShifter.sport,)
 
+  def update(self, can_packets):
+    ret = super().update(can_packets)
+    guard = self.CS.lta_guard
+    if guard is not None:
+      cp = self.can_parsers[Bus.pt]
+      now = can_packets[-1][0] if can_packets else 0
+      guard.observe(now, cp.ts_nanos["EPS_STATUS"]["LTA_STATE"], cp.vl_all["EPS_STATUS"]["LTA_STATE"], ret.canValid)
+      # Reuse immediate steerUnavailable + no-entry. Latched until interface recreation.
+      if guard.failed:
+        ret.steerFaultPermanent = True
+    return ret
+
   @staticmethod
   def get_pid_accel_limits(CP, current_speed, cruise_speed):
     return CarControllerParams(CP).ACCEL_MIN, CarControllerParams(CP).ACCEL_MAX
