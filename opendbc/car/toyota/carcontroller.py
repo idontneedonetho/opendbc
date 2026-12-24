@@ -143,7 +143,10 @@ class CarController(CarControllerBase):
     can_sends.append(steer_command)
 
     # STEERING_LTA does not seem to allow more rate by sending faster, and may wind up easier
-    if self.frame % 2 == 0 and self.CP.flags & ToyotaFlags.TSS2:
+    # Gate on steerControlType (set by ANGLE_CONTROL), not the TSS2 flag: some
+    # TSS-P DBC cars (e.g. Prius with swapped TSS2 rack) run angle control
+    # without the TSS2 flag, which radar_interface uses for message ranges.
+    if self.frame % 2 == 0 and self.CP.steerControlType == SteerControlType.angle:
       lta_active = lat_active and self.CP.steerControlType == SteerControlType.angle
       # cut steering torque with TORQUE_WIND_DOWN when either EPS torque or driver torque is above
       # the threshold, to limit max lateral acceleration and for driver torque blending respectively.

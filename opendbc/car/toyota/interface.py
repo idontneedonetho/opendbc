@@ -46,7 +46,11 @@ class CarInterface(CarInterfaceBase):
         from openpilot.common.params import Params
 
         if Params().get_bool("LTA_test"):
-          ret.flags |= ToyotaFlags.ANGLE_CONTROL.value | ToyotaFlags.TSS2.value
+          # ANGLE_CONTROL only — do NOT set TSS2 here: radar_interface picks
+          # message ranges by the TSS2 flag, and this car uses the TSS-P
+          # toyota_adas DBC (0x210 range), not the TSS2 one (0x180).
+          # carcontroller gates STEERING_LTA on steerControlType instead.
+          ret.flags |= ToyotaFlags.ANGLE_CONTROL.value
       except Exception:
         pass
 
