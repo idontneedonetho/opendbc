@@ -37,6 +37,19 @@ class CarInterface(CarInterfaceBase):
       ret.safetyConfigs[0].safetyParam |= ToyotaSafetyFlags.SECOC.value
       ret.dashcamOnly = is_release
 
+    # Prius test toggle: angle (LTA) control on the swapped TSS2 rack.
+    # Default off (torque). Enable in dev settings while parked; applies on restart.
+    if candidate == CAR.TOYOTA_PRIUS and any(
+        fw.ecu == "eps" and fw.fwVersion == b'8965B47070\x00\x00\x00\x00\x00\x00' for fw in car_fw
+    ):
+      try:
+        from openpilot.common.params import Params
+
+        if Params().get_bool("LTA_test"):
+          ret.flags |= ToyotaFlags.ANGLE_CONTROL.value | ToyotaFlags.TSS2.value
+      except Exception:
+        pass
+
     if ret.flags & ToyotaFlags.ANGLE_CONTROL:
       ret.steerControlType = SteerControlType.angle
       ret.safetyConfigs[0].safetyParam |= ToyotaSafetyFlags.LTA.value
@@ -72,7 +85,7 @@ class CarInterface(CarInterfaceBase):
           ret.steerActuatorDelay = 0.25
           CarInterfaceBase.configure_torque_tune(candidate, ret.lateralTuning, steering_angle_deadzone_deg=0.2)
 
-      if swapped_tss2_rack:
+      if swapped_tss2_rack and not (ret.flags & ToyotaFlags.ANGLE_CONTROL):
         # Use native TOYOTA_PRIUS_TSS2 lateral torque parameters (latAccelFactor,
         # friction, maxLateralAccel) to match the stiffer TSS2 steering rack.
         tss2 = get_torque_params()['TOYOTA_PRIUS_TSS2']
