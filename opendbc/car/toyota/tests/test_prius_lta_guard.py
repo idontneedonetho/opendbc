@@ -18,14 +18,14 @@ def arm():
 
 def test_no_ack_latches_and_blocks_reentry():
   g = arm()
-  for t in (42, 82, 122, 162, 202, 242, 282):
+  for t in range(42, 483, 40):
     g.observe(t * MS, t * MS, [1], True)
     assert g.allow(True, t * MS)
-  g.observe(302 * MS, 302 * MS, [5], True)
-  assert g.failed and not g.allow(True, 302 * MS)
-  assert not g.allow(False, 303 * MS)
-  g.observe(310 * MS, 310 * MS, [1], True)
-  assert not g.allow(True, 311 * MS)
+  g.observe(502 * MS, 502 * MS, [5], True)
+  assert g.failed and not g.allow(True, 502 * MS)
+  assert not g.allow(False, 503 * MS)
+  g.observe(510 * MS, 510 * MS, [1], True)
+  assert not g.allow(True, 511 * MS)
 
 
 def test_confirmation_loss_and_normal_disengagement():
@@ -54,7 +54,7 @@ def test_prior_active_is_not_ack_and_no_cached_status():
   g.observe(MS, MS, [5], True)
   assert g.allow(True, 2 * MS)
   assert not g.confirmed
-  for t in (42, 82, 122, 162, 202, 242, 282):
+  for t in range(42, 283, 40):
     g.observe(t * MS, MS, [], True)
     if t >= 201:
       assert g.failed
@@ -84,30 +84,50 @@ def test_ipc_clock_skew_and_driver_override_recovery():
   assert g.confirmed and not g.failed
 
 
-def test_controller_x3_empty_drain_and_override_angle_reset():
+def test_controller_paired_clock_aux_fields_and_urgent_edges():
   cp = CarInterface.get_params(CAR.TOYOTA_PRIUS, gen_empty_fingerprint(), [], False, False, False)
   cp.flags |= ToyotaFlags.ANGLE_CONTROL.value
   cp.steerControlType = structs.CarParams.SteerControlType.angle
   ci = CarInterface(cp)
-  assert ci.CS.lta_guard is not None
+  assert ci.CS.lta_guard is not None and ci.CC.prius_lta_clock
 
-  ci.CS.lta_guard.observe(100 * MS, 100 * MS, [1], True)
-  # Empty CAN drain while bus is valid must not fault or clobber readiness
-  ci.CS.out = structs.CarState(canValid=True, steeringAngleDeg=7.5, steeringAngleOffsetDeg=0.5, steeringTorque=0.0, vEgoRaw=10.0).as_reader()
+  dec = CANParser('toyota_nodsu_pt_generated', [(740, 0), (401, 0)], 0)
   cc = structs.CarControl(enabled=True, latActive=True, actuators=structs.CarControl.Actuators(steeringAngleDeg=9.0)).as_reader()
-  _, sends = ci.apply(cc, 110 * MS)
-  dec = CANParser('toyota_nodsu_pt_generated', [(401, 0)], 0)
-  lta = next(d for addr, d, bus in sends if addr == 401 and bus == 0)
-  dec.update([(110 * MS, [(401, lta, 0)])])
-  assert dec.vl[401]['SETME_X3'] == 3 and dec.vl[401]['STEER_REQUEST'] == 1
 
-  ci.CS.lta_guard.observe(140 * MS, 140 * MS, [5], True)
-  # Full driver torque override (> MAX_USER_TORQUE) drops STEER_REQUEST and resets last_angle to measured angle
+  lka_cnts, lta_cnts = [], []
+  last_lka = None
+  for step in range(24):
+    t = (100 + step * 10) * MS
+    ci.CS.lta_guard.observe(t, t, [5 if step > 0 else 1], True)
+    ci.CS.out = structs.CarState(canValid=True, steeringAngleDeg=7.5, steeringAngleOffsetDeg=0.5, steeringTorque=60.0, vEgoRaw=10.0).as_reader()
+    _, sends = ci.apply(cc, t)
+    for addr, d, bus in sends:
+      if bus == 0 and addr in (740, 401):
+        dec.update([(t, [(addr, d, 0)])])
+        if addr == 740:
+          last_lka = int(dec.vl[740]['COUNTER'])
+          lka_cnts.append(last_lka)
+        else:
+          c = int(dec.vl[401]['COUNTER'])
+          lta_cnts.append(c)
+          assert last_lka is not None and c == (last_lka + 1) % 64
+          assert dec.vl[401]['SETME_X3'] == 3 and dec.vl[401]['STEER_REQUEST'] == 1
+          assert dec.vl[401]['PERCENTAGE'] == 65 and dec.vl[401]['ANGLE'] == 8.0
+
+  # 24 frames (240 ms) -> exactly 10 LKA and 10 LTA frames (41.67 Hz), alternating +1/+2 counter steps
+  assert len(lka_cnts) == 10 and len(lta_cnts) == 10
+  assert [(b - a) % 64 for a, b in zip(lka_cnts, lka_cnts[1:], strict=False)] == [1, 2, 1, 2, 1, 2, 1, 2, 1]
+
+  # Off-slot frame (frame 26 -> slot_mod 2, normally silent): full driver torque override (> MAX_USER_TORQUE)
+  # must emit paired 0x2E4 + 0x191 immediately, drop STEER_REQUEST, and reset last_angle to measured angle
+  ci.CC.frame = 26
+  t = 360 * MS
+  ci.CS.lta_guard.observe(t, t, [5], True)
   ci.CS.out = structs.CarState(canValid=True, steeringAngleDeg=12.0, steeringAngleOffsetDeg=0.5, steeringTorque=600.0, vEgoRaw=10.0).as_reader()
-  ci.CC.frame = 2
-  _, sends = ci.apply(cc, 150 * MS)
-  lta = next(d for addr, d, bus in sends if addr == 401 and bus == 0)
-  dec.update([(150 * MS, [(401, lta, 0)])])
-  assert dec.vl[401]['STEER_REQUEST'] == 0 and abs(ci.CC.last_angle - 12.5) < 1e-6
-  ci.CS.lta_guard.observe(180 * MS, 180 * MS, [1], True)
+  _, sends = ci.apply(cc, t)
+  by_addr = {addr: d for addr, d, bus in sends if bus == 0 and addr in (740, 401)}
+  assert 740 in by_addr and 401 in by_addr
+  dec.update([(t, [(740, by_addr[740], 0), (401, by_addr[401], 0)])])
+  assert int(dec.vl[401]['COUNTER']) == (int(dec.vl[740]['COUNTER']) + 1) % 64
+  assert dec.vl[401]['STEER_REQUEST'] == 0 and dec.vl[401]['PERCENTAGE'] == 0 and abs(ci.CC.last_angle - 12.5) < 1e-6
   assert not ci.CS.lta_guard.failed

@@ -2,8 +2,8 @@
 
 
 class PriusLtaGuard:
-  # 25 Hz EPS_STATUS (up to 85 ms interval + ~22 ms IPC lag measured on C4), 50 Hz STEERING_LTA.
-  ACK_NS = 300_000_000
+  # 25 Hz EPS_STATUS (up to 85 ms interval + ~22 ms IPC lag measured on C4), ~41.67 Hz paired STEERING_LTA.
+  ACK_NS = 500_000_000
   STALE_NS = 200_000_000
 
   def __init__(self):

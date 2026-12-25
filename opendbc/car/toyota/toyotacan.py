@@ -3,7 +3,7 @@ from opendbc.car.structs import CarParams
 SteerControlType = CarParams.SteerControlType
 
 
-def create_steer_command(packer, steer, steer_req):
+def create_steer_command(packer, steer, steer_req, counter=None):
   """Creates a CAN message for the Toyota Steer Command."""
 
   values = {
@@ -11,10 +11,13 @@ def create_steer_command(packer, steer, steer_req):
     "STEER_TORQUE_CMD": steer,
     "SET_ME_1": 1,
   }
+  if counter is not None:
+    values["COUNTER"] = counter
   return packer.make_can_msg("STEERING_LKA", 0, values)
 
 
-def create_lta_steer_command(packer, steer_control_type, steer_angle, steer_req, frame, torque_wind_down, x3=None):
+def create_lta_steer_command(packer, steer_control_type, steer_angle, steer_req, frame, torque_wind_down,
+                             x3=None, percentage=100, angle=0):
   """Creates a CAN message for the Toyota LTA Steer Command."""
 
   values = {
@@ -22,9 +25,9 @@ def create_lta_steer_command(packer, steer_control_type, steer_angle, steer_req,
     "SETME_X1": 1,  # suspected LTA feature availability
     # 1 for TSS 2.5 cars, 3 for TSS 2.0. Send based on whether we're using LTA for lateral control
     "SETME_X3": (1 if steer_control_type == SteerControlType.angle else 3) if x3 is None else x3,
-    "PERCENTAGE": 100,
+    "PERCENTAGE": percentage,
     "TORQUE_WIND_DOWN": torque_wind_down,
-    "ANGLE": 0,
+    "ANGLE": angle,
     "STEER_ANGLE_CMD": steer_angle,
     "STEER_REQUEST": steer_req,
     "STEER_REQUEST_2": steer_req,

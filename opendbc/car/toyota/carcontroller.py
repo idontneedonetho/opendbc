@@ -32,6 +32,12 @@ MAX_STEER_RATE_FRAMES = 17  # tx control frames needed before torque can be cut
 # EPS allows user torque above threshold for 50 frames before permanently faulting
 MAX_USER_TORQUE = 500
 
+# Prius TSS 2.0 (8965B47070) native 41.67 Hz (5 sends / 120 ms) paired camera schedule & effort->PERCENTAGE curve
+PRIUS_LKA_SLOTS = (0, 3, 5, 7, 10)
+PRIUS_LTA_SLOTS = (1, 4, 6, 8, 11)
+PRIUS_LTA_PCT_BINS = [0, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20]
+PRIUS_LTA_PCT_VALS = [100, 100, 99, 91, 84, 76, 65, 60, 47, 39, 33, 27, 12, 10, 0]
+
 
 def get_long_tune(CP, params):
   if CP.flags & (ToyotaFlags.TSS2 | ToyotaFlags.SDSU):
@@ -75,6 +81,13 @@ class CarController(CarControllerBase):
     self.secoc_acc_message_counter = 0
     self.secoc_prev_reset_counter = 0
 
+    self.prius_lta_clock = self.CP.carFingerprint == CAR.TOYOTA_PRIUS and self.CP.steerControlType == SteerControlType.angle
+    self.prius_clock_offset = 0
+    self.prius_lka_slot = -1
+    self.prius_lka_counter = 0
+    self.prius_was_active = False
+    self.prius_last_wind_down = 0
+
   def update(self, CC, CS, now_nanos):
     actuators = CC.actuators
     stopping = actuators.longControlState == LongCtrlState.stopping
@@ -117,15 +130,33 @@ class CarController(CarControllerBase):
       apply_torque = 0
 
     # *** steer angle ***
+    lta_active = lat_active and self.CP.steerControlType == SteerControlType.angle
+    torque_wind_down = 100 if lta_active and full_torque_condition else 0
+
+    if self.prius_lta_clock:
+      slot_mod = (self.frame - self.prius_clock_offset) % 12
+      send_lka = slot_mod in PRIUS_LKA_SLOTS
+      send_lta = slot_mod in PRIUS_LTA_SLOTS
+      release = self.prius_was_active and not lta_active
+      wind_drop = lta_active and self.prius_last_wind_down != 0 and torque_wind_down == 0
+      if not send_lta and (release or wind_drop):
+        # Emit deactivation or driver-override wind-down immediately and re-anchor the 24 ms pair grid.
+        self.prius_clock_offset = (self.frame - 1) % 12
+        send_lka = True
+        send_lta = True
+    else:
+      send_lka = True
+      send_lta = self.frame % 2 == 0 and bool(self.CP.flags & ToyotaFlags.TSS2 or self.CP.steerControlType == SteerControlType.angle)
+
     if self.CP.steerControlType == SteerControlType.angle:
       # If using LTA control, disable LKA and set steering angle command
       apply_torque = 0
       apply_steer_req = False
-      if self.frame % 2 == 0:
+      if send_lta:
         # EPS uses the torque sensor angle to control with, offset to compensate
         apply_angle = actuators.steeringAngleDeg + CS.out.steeringAngleOffsetDeg
 
-        # Angular rate limit based on speed
+        # Angular rate limit based on speed (evaluated once per transmitted 0x191 frame)
         self.last_angle = apply_std_steer_angle_limits(apply_angle, self.last_angle, CS.out.vEgoRaw,
                                                        CS.out.steeringAngleDeg + CS.out.steeringAngleOffsetDeg,
                                                        lat_active, self.params.ANGLE_LIMITS)
@@ -135,31 +166,46 @@ class CarController(CarControllerBase):
     # toyota can trace shows STEERING_LKA at 42Hz, with counter adding alternatively 1 and 2;
     # sending it at 100Hz seem to allow a higher rate limit, as the rate limit seems imposed
     # on consecutive messages
-    steer_command = toyotacan.create_steer_command(self.packer, apply_torque, apply_steer_req)
-    if self.CP.flags & ToyotaFlags.SECOC.value:
-      # TODO: check if this slow and needs to be done by the CANPacker
-      steer_command = add_mac(self.secoc_key,
-                              int(CS.secoc_synchronization['TRIP_CNT']),
-                              int(CS.secoc_synchronization['RESET_CNT']),
-                              self.secoc_lka_message_counter,
-                              steer_command)
-      self.secoc_lka_message_counter += 1
-    can_sends.append(steer_command)
+    if send_lka:
+      lka_counter = None
+      if self.prius_lta_clock:
+        self.prius_lka_slot += 1
+        self.prius_lka_counter = ((3 * self.prius_lka_slot) // 2) % 64
+        lka_counter = self.prius_lka_counter
+      steer_command = toyotacan.create_steer_command(self.packer, apply_torque, apply_steer_req, lka_counter)
+      if self.CP.flags & ToyotaFlags.SECOC.value:
+        # TODO: check if this slow and needs to be done by the CANPacker
+        steer_command = add_mac(self.secoc_key,
+                                int(CS.secoc_synchronization['TRIP_CNT']),
+                                int(CS.secoc_synchronization['RESET_CNT']),
+                                self.secoc_lka_message_counter,
+                                steer_command)
+        self.secoc_lka_message_counter += 1
+      can_sends.append(steer_command)
 
     # STEERING_LTA does not seem to allow more rate by sending faster, and may wind up easier
     # Also send on ANGLE_CONTROL without TSS2 (e.g. TSS-P Prius with swapped TSS2 rack),
     # while keeping stock inactive STEERING_LTA on native TSS2 torque cars.
-    if self.frame % 2 == 0 and (self.CP.flags & ToyotaFlags.TSS2 or self.CP.steerControlType == SteerControlType.angle):
-      lta_active = lat_active and self.CP.steerControlType == SteerControlType.angle
+    if send_lta:
       # cut steering torque with TORQUE_WIND_DOWN when either EPS torque or driver torque is above
       # the threshold, to limit max lateral acceleration and for driver torque blending respectively.
       # TORQUE_WIND_DOWN at 0 ramps down torque at roughly the max down rate of 1500 units/sec
-      torque_wind_down = 100 if lta_active and full_torque_condition else 0
+      if self.prius_lta_clock:
+        lta_frame = (self.prius_lka_counter + 1) % 64
+        wheel_angle = CS.out.steeringAngleDeg + CS.out.steeringAngleOffsetDeg
+        lta_pct = int(round(float(np.interp(abs(CS.out.steeringTorque) // 5, PRIUS_LTA_PCT_BINS, PRIUS_LTA_PCT_VALS))))
+        lta_angle = 0.0 if abs(wheel_angle) > 63.5 else round(wheel_angle * 2.0) / 2.0
+        lta_x3 = 3
+      else:
+        lta_frame = self.frame // 2
+        lta_pct = 100
+        lta_angle = 0
+        lta_x3 = None
       can_sends.append(toyotacan.create_lta_steer_command(self.packer, self.CP.steerControlType, self.last_angle,
-                                                          lta_active, self.frame // 2, torque_wind_down,
-                                                          # Matching 2021-22 Prius TSS 2.0 factory captures use 3,
-                                                          # not the 1 used by the TSS 2.5 angle path.
-                                                          3 if self.CP.carFingerprint == CAR.TOYOTA_PRIUS else None))
+                                                          lta_active, lta_frame, torque_wind_down,
+                                                          x3=lta_x3, percentage=lta_pct, angle=lta_angle))
+      self.prius_was_active = lta_active
+      self.prius_last_wind_down = torque_wind_down
 
       if self.CP.flags & ToyotaFlags.SECOC.value:
         lta_steer_2 = toyotacan.create_lta_steer_command_2(self.packer, self.frame // 2)
