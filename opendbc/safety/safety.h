@@ -182,6 +182,8 @@ static bool rx_msg_safety_check(const CANPacket_t *msg,
   bool valid = is_msg_valid(index);
   if (!valid) {
     exit_controls();
+    safety.toyota_aol_lat_allowed = false;
+    safety.toyota_aol_grab_cnt = 0U;
   }
   return valid;
 }
@@ -190,6 +192,8 @@ static bool rx_hook_copy(const CANPacket_t *msg) {
   bool valid = rx_msg_safety_check(msg, &safety_setup.current_safety_config, safety_setup.current_hooks);
   bool whitelisted = get_addr_check_index(msg, safety_setup.current_safety_config.rx_checks, safety_setup.current_safety_config.rx_checks_len) != -1;
   if (valid && whitelisted) {
+    safety_setup.current_hooks->rx(msg);
+  } else if (safety_setup.toyota_aol && msg_matches(msg, 0x412U, 2U, 8U)) {
     safety_setup.current_hooks->rx(msg);
   }
 
@@ -284,6 +288,8 @@ static void tick_copy(void) {
     if (status->lagging || !is_msg_valid(i)) {
       rx_checks_invalid = true;
       exit_controls();
+      safety.toyota_aol_lat_allowed = false;
+      safety.toyota_aol_grab_cnt = 0U;
     }
   }
 
@@ -296,6 +302,8 @@ static void heartbeat_check_copy(void) {
     safety.heartbeat_engaged_mismatches += 1U;
     if (safety.heartbeat_engaged_mismatches >= 3U) {
       exit_controls();
+      safety.toyota_aol_lat_allowed = false;
+      safety.toyota_aol_grab_cnt = 0U;
     }
   } else {
     safety.heartbeat_engaged_mismatches = 0U;
@@ -304,6 +312,8 @@ static void heartbeat_check_copy(void) {
 
 static void relay_malfunction_set(void) {
   safety.relay_malfunction = true;
+  safety.toyota_aol_lat_allowed = false;
+  safety.toyota_aol_grab_cnt = 0U;
 }
 
 // exit controls on rising edge of a press, or on any press when while_held

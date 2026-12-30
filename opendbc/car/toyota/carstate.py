@@ -43,6 +43,7 @@ class CarState(CarStateBase):
     self.angle_offset = FirstOrderFilter(None, 60.0, DT_CTRL, initialized=False)
 
     self.lkas_button = 0
+    self.lkas_status_prev: int | None = None
     self.distance_button = 0
 
     self.pcm_follow_distance = 0
@@ -205,6 +206,17 @@ class CarState(CarStateBase):
       self.distance_button = self.sdsu.dist_btn
 
       buttonEvents += create_button_events(self.distance_button, prev_distance_button, {1: ButtonType.gapAdjustCruise})
+
+    if self.CP.carFingerprint == CAR.TOYOTA_PRIUS and not (self.CP.flags & ToyotaFlags.TSS2) and cp_cam.ts_nanos["LKAS_HUD"]["LKAS_STATUS"] > 0:
+      # Camera-latched LKAS_HUD.LKAS_STATUS toggles 0 <-> 1 on physical LKA button press
+      lkas_status = int(cp_cam.vl["LKAS_HUD"]["LKAS_STATUS"])
+      if lkas_status in (0, 1):
+        if self.lkas_status_prev is None:
+          self.lkas_status_prev = lkas_status
+        elif lkas_status != self.lkas_status_prev:
+          self.lkas_status_prev = lkas_status
+          buttonEvents.extend(create_button_events(1, 0, {1: ButtonType.lkas}) +
+                              create_button_events(0, 1, {1: ButtonType.lkas}))
 
     ret.buttonEvents = buttonEvents
     return ret

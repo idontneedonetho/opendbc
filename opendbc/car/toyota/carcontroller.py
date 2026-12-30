@@ -8,7 +8,7 @@ from opendbc.car.common.pid import PIDController
 from opendbc.car.secoc import add_mac, build_sync_mac
 from opendbc.car.interfaces import CarControllerBase
 from opendbc.car.toyota import toyotacan
-from opendbc.car.toyota.values import CAR, CarControllerParams, ToyotaFlags
+from opendbc.car.toyota.values import CAR, CarControllerParams, ToyotaFlags, ToyotaSafetyFlags
 from opendbc.can import CANPacker
 
 Ecu = structs.CarParams.Ecu
@@ -74,6 +74,12 @@ class CarController(CarControllerBase):
     self.secoc_lta_message_counter = 0
     self.secoc_acc_message_counter = 0
     self.secoc_prev_reset_counter = 0
+    self.aol_ui_enabled = (
+      self.CP.carFingerprint == CAR.TOYOTA_PRIUS and
+      bool(self.CP.safetyConfigs) and
+      bool(self.CP.safetyConfigs[0].safetyParam & ToyotaSafetyFlags.AOL.value)
+    )
+    self.prev_lat_active = False
 
   def update(self, CC, CS, now_nanos):
     actuators = CC.actuators
@@ -309,10 +315,16 @@ class CarController(CarControllerBase):
         # forcing the pcm to disengage causes a bad fault sound so play a good sound instead
         send_ui = True
 
+      if self.aol_ui_enabled and bool(CC.latActive) != self.prev_lat_active:
+        send_ui = True
+        self.prev_lat_active = bool(CC.latActive)
+
       if self.frame % 20 == 0 or send_ui:
+        ui_enabled = CC.latActive if self.aol_ui_enabled else CC.enabled
+        ui_lkas_status = (1 if CC.latActive else 0) if self.aol_ui_enabled else 1
         can_sends.append(toyotacan.create_ui_command(self.packer, steer_alert, pcm_cancel_cmd, hud_control.leftLaneVisible,
                                                      hud_control.rightLaneVisible, hud_control.leftLaneDepart,
-                                                     hud_control.rightLaneDepart, CC.enabled, CS.lkas_hud))
+                                                     hud_control.rightLaneDepart, ui_enabled, CS.lkas_hud, ui_lkas_status))
 
       if (self.frame % 100 == 0 or send_ui) and self.CP.flags & ToyotaFlags.DISABLE_RADAR.value:
         can_sends.append(toyotacan.create_fcw_command(self.packer, fcw_alert))

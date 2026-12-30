@@ -50,6 +50,13 @@ class CarInterface(CarInterfaceBase):
       ret.steerActuatorDelay = 0.12  # Default delay, Prius has larger delay
       ret.steerLimitTimer = 0.4
 
+    try:
+      from openpilot.common.params import Params
+      if candidate == CAR.TOYOTA_PRIUS and Params().get_bool("AlwaysOnLateral"):
+        ret.safetyConfigs[0].safetyParam |= ToyotaSafetyFlags.AOL.value
+    except Exception:
+      pass
+
     stop_and_go = bool(ret.flags & ToyotaFlags.TSS2)
 
     # In TSS2 cars, the camera does long control

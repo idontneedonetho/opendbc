@@ -341,6 +341,12 @@ typedef struct {
   bool volkswagen_resume_button_prev;
   bool volkswagen_brake_pedal_switch;
   bool volkswagen_brake_pressure_detected;
+
+  bool toyota_aol_lat_allowed;
+  uint8_t toyota_aol_grab_cnt;
+  bool toyota_aol_main_on;
+  bool toyota_aol_lkas_seen;
+  uint8_t toyota_aol_lkas_prev;
 } SafetyState;
 
 typedef struct {
@@ -385,6 +391,7 @@ typedef struct {
   bool toyota_alt_brake;
   bool toyota_stock_longitudinal;
   bool toyota_lta;
+  bool toyota_aol;
   int toyota_dbc_eps_torque_factor;   // conversion factor for STEER_TORQUE_EPS in %: see dbc file
 
   bool volkswagen_longitudinal;

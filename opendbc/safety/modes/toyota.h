@@ -51,6 +51,10 @@
   {.msg = {{0x1D2, 0, 8, 33U, .ignore_counter = true, .ignore_quality_flag = true}, { 0 }, { 0 }}},                           \
   {.msg = {{0x224, 0, 8, 40U, .ignore_checksum = true, .ignore_counter = true, .ignore_quality_flag = true}, { 0 }, { 0 }}},  \
 
+#define TOYOTA_AOL_RX_CHECKS(lta)                                                                                                          \
+  TOYOTA_RX_CHECKS(lta)                                                                                                                    \
+  {.msg = {{0x1D3, 0, 8, 31U, .ignore_counter = true, .ignore_quality_flag = true}, { 0 }, { 0 }}},                           \
+
 #define TOYOTA_SECOC_RX_CHECKS                                                                                                             \
   TOYOTA_COMMON_RX_CHECKS(false)                                                                                                           \
   {.msg = {{0x176, 0, 8, 32U, .ignore_counter = true, .ignore_quality_flag = true}, { 0 }, { 0 }}},                           \
@@ -108,6 +112,20 @@ static void toyota_rx_hook(const CANPacket_t *msg) {
     int torque_driver_new = to_signed(GET_BYTES_BE(msg, 1, 2), 16);
     update_sample(&safety.torque_driver, torque_driver_new);
 
+    if (safety_setup.toyota_aol && safety.toyota_aol_lat_allowed) {
+      if (safety.controls_allowed) {
+        safety.toyota_aol_grab_cnt = 0U;
+      } else if ((torque_driver_new > 150) || (torque_driver_new < -150)) {
+        safety.toyota_aol_grab_cnt += 1U;
+        if (safety.toyota_aol_grab_cnt >= 5U) {  // ~0.1 s at 50 Hz
+          safety.toyota_aol_lat_allowed = false;
+          safety.toyota_aol_grab_cnt = 0U;
+        }
+      } else {
+        safety.toyota_aol_grab_cnt = 0U;
+      }
+    }
+
     // LTA request angle should match current angle while inactive, clipped to max accepted angle.
     // note that angle can be relative to init angle on some TSS2 platforms, LTA has the same offset
     bool steer_angle_initializing = GET_BIT(msg, 3U);
@@ -135,7 +153,35 @@ static void toyota_rx_hook(const CANPacket_t *msg) {
     if (msg_matches(msg, 0x1D2U, 0U)) {
       bool cruise_engaged = GET_BIT(msg, 5U);  // PCM_CRUISE.CRUISE_ACTIVE
       pcm_cruise_check(cruise_engaged);
+      if (safety_setup.toyota_aol && safety.controls_allowed) {
+        safety.toyota_aol_lat_allowed = true;
+        safety.toyota_aol_grab_cnt = 0U;
+      }
       safety.gas_pressed = !GET_BIT(msg, 4U);  // PCM_CRUISE.GAS_RELEASED
+    }
+    if (safety_setup.toyota_aol && msg_matches(msg, 0x1D3U, 0U)) {
+      bool main_on = GET_BIT(msg, 15U);  // PCM_CRUISE_2.MAIN_ON
+      safety.toyota_aol_main_on = main_on;
+      if (!main_on) {
+        safety.toyota_aol_lat_allowed = false;
+        safety.toyota_aol_grab_cnt = 0U;
+      }
+    }
+    if (safety_setup.toyota_aol && msg_matches(msg, 0x412U, 2U)) {
+      uint8_t lkas_status = (msg->data[0] >> 6) & 0x3U;  // LKAS_HUD.LKAS_STATUS
+      if (lkas_status <= 1U) {
+        if (!safety.toyota_aol_lkas_seen) {
+          safety.toyota_aol_lkas_seen = true;
+          safety.toyota_aol_lkas_prev = lkas_status;
+        } else if (lkas_status != safety.toyota_aol_lkas_prev) {
+          safety.toyota_aol_lkas_prev = lkas_status;
+          if (!safety.controls_allowed && safety.toyota_aol_main_on &&
+              !safety.safety_rx_checks_invalid && !safety.relay_malfunction) {
+            safety.toyota_aol_lat_allowed = !safety.toyota_aol_lat_allowed;
+            safety.toyota_aol_grab_cnt = 0U;
+          }
+        }
+      }
     }
     if (!safety_setup.toyota_alt_brake && msg_matches(msg, 0x226U, 0U)) {
       safety.brake_pressed = GET_BIT(msg, 37U);  // BRAKE_MODULE.BRAKE_PRESSED (toyota_nodsu_pt_generated.dbc)
@@ -366,6 +412,7 @@ static safety_config toyota_init(uint16_t param) {
   const uint32_t TOYOTA_PARAM_ALT_BRAKE = 1UL << TOYOTA_PARAM_OFFSET;
   const uint32_t TOYOTA_PARAM_STOCK_LONGITUDINAL = 2UL << TOYOTA_PARAM_OFFSET;
   const uint32_t TOYOTA_PARAM_LTA = 4UL << TOYOTA_PARAM_OFFSET;
+  const uint32_t TOYOTA_PARAM_AOL = 16UL << TOYOTA_PARAM_OFFSET;
 
 #ifdef ALLOW_DEBUG
   const uint32_t TOYOTA_PARAM_SECOC = 8UL << TOYOTA_PARAM_OFFSET;
@@ -375,6 +422,7 @@ static safety_config toyota_init(uint16_t param) {
   safety_setup.toyota_alt_brake = GET_FLAG(param, TOYOTA_PARAM_ALT_BRAKE);
   safety_setup.toyota_stock_longitudinal = GET_FLAG(param, TOYOTA_PARAM_STOCK_LONGITUDINAL);
   safety_setup.toyota_lta = GET_FLAG(param, TOYOTA_PARAM_LTA);
+  safety_setup.toyota_aol = GET_FLAG(param, TOYOTA_PARAM_AOL);
   uint32_t eps_factor = param & TOYOTA_EPS_FACTOR;
   safety_setup.toyota_dbc_eps_torque_factor = (int)eps_factor;
 
@@ -399,6 +447,18 @@ static safety_config toyota_init(uint16_t param) {
     };
 
     SET_RX_CHECKS(toyota_secoc_rx_checks, ret);
+  } else if (safety_setup.toyota_aol) {
+    static const RxCheck toyota_aol_lka_rx_checks[] = {
+      TOYOTA_AOL_RX_CHECKS(false)
+    };
+    static const RxCheck toyota_aol_lta_rx_checks[] = {
+      TOYOTA_AOL_RX_CHECKS(true)
+    };
+    if (safety_setup.toyota_lta) {
+      SET_RX_CHECKS(toyota_aol_lta_rx_checks, ret);
+    } else {
+      SET_RX_CHECKS(toyota_aol_lka_rx_checks, ret);
+    }
   } else if (safety_setup.toyota_lta) {
     // Check the quality flag for angle measurement when using LTA, since it's not set on TSS-P cars
     static const RxCheck toyota_lta_rx_checks[] = {
