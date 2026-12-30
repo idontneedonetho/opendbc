@@ -1,7 +1,10 @@
 import unittest
 
+from opendbc.can import CANPacker
 from opendbc.car import Bus
 from opendbc.car.structs import CarParams
+from opendbc.car.toyota.carstate import CarState
+from opendbc.car.toyota.interface import CarInterface
 from opendbc.car.fw_versions import build_fw_dict
 from opendbc.car.toyota.fingerprints import FW_VERSIONS
 from opendbc.car.toyota.values import CAR, DBC, ToyotaFlags, FW_QUERY_CONFIG, PLATFORM_CODE_ECUS, \
@@ -54,6 +57,100 @@ class TestToyotaInterfaces(unittest.TestCase):
 
         if car_model not in (CAR.TOYOTA_PRIUS_V, CAR.LEXUS_CTH):
           assert Ecu.eps in present_ecus
+
+
+class TestToyotaSDSU(unittest.TestCase):
+  def sdsu_fingerprint(self):
+    return {0: {0x2FF: b'\x00' * 8}, 1: {}, 2: {}}
+
+  def test_sdsu_detection(self):
+    # TSS-P car with an sDSU dongle: openpilot longitudinal + stop and go
+    CP = CarInterface.get_params(CAR.TOYOTA_COROLLA, self.sdsu_fingerprint(), [], False, False, False)
+    assert CP.flags & ToyotaFlags.SDSU.value
+    assert CP.openpilotLongitudinalControl
+    assert CP.autoResumeSng
+    assert CP.minEnableSpeed < 0
+
+    # NO_DSU TSS-P car (radar-based ACC): dongle not detected
+    CP = CarInterface.get_params(CAR.TOYOTA_CAMRY, self.sdsu_fingerprint(), [], False, False, False)
+    assert not (CP.flags & ToyotaFlags.SDSU.value)
+    assert not CP.openpilotLongitudinalControl
+
+    # no dongle: TSS-P car keeps stock longitudinal
+    CP = CarInterface.get_params(CAR.TOYOTA_COROLLA, {0: {}, 1: {}, 2: {}}, [], False, False, False)
+    assert not (CP.flags & ToyotaFlags.SDSU.value)
+    assert not CP.openpilotLongitudinalControl
+
+    # TSS2 car: dongle not detected, longitudinal works via the camera anyway
+    CP = CarInterface.get_params(CAR.TOYOTA_CAMRY_TSS2, self.sdsu_fingerprint(), [], False, False, False)
+    assert not (CP.flags & ToyotaFlags.SDSU.value)
+    assert CP.openpilotLongitudinalControl
+
+  def test_sdsu_distance_button(self):
+    CP = CarParams(carFingerprint=CAR.TOYOTA_COROLLA.value, flags=ToyotaFlags.SDSU.value)
+    parsers = CarState.get_can_parsers(CP)
+    assert Bus.sdsu in parsers
+
+    CP2 = CarParams(carFingerprint=CAR.TOYOTA_COROLLA.value)
+    assert Bus.sdsu not in CarState.get_can_parsers(CP2)
+
+    cs = CarState(CP)
+    packer = CANPacker("toyota_sdsu")
+    for btn in (1, 0, 1):
+      addr, dat, bus = packer.make_can_msg("SDSU", 0, {"FD_BUTTON": btn})
+      parsers[Bus.sdsu].update([1, [(addr, dat, bus)]])
+      cs.update(parsers)
+      assert cs.distance_button == btn
+
+
+class TestToyotaSwappedTSS2Rack(unittest.TestCase):
+  # 2021+ TSS2 steering rack swapped into a TSS-P Prius (EPS 8965B47070)
+  TSS2_RACK_FW = b'8965B47070\x00\x00\x00\x00\x00\x00'
+  GOOD_EPS_FW = b'8965B47060\x00\x00\x00\x00\x00\x00'
+  BAD_SENSOR_FW = b'8965B47021\x00\x00\x00\x00\x00\x00'
+  empty_fp = {0: {}, 1: {}, 2: {}}
+  sdsu_fp = {0: {0x2FF: b'\x00' * 8}, 1: {}, 2: {}}
+
+  def eps_car_fw(self, fw):
+    return [CarParams.CarFw(ecu="eps", fwVersion=fw, address=0x7a1, subAddress=0)]
+
+  def test_swapped_rack_supported(self):
+    # No dashcam gate, treated like a native TSS2 EPS: no delay bump, no deadzone
+    CP = CarInterface.get_params(CAR.TOYOTA_PRIUS, self.empty_fp, self.eps_car_fw(self.TSS2_RACK_FW), False, False, False)
+    assert not CP.dashcamOnly
+    self.assertAlmostEqual(CP.steerActuatorDelay, 0.12)
+    self.assertAlmostEqual(CP.lateralTuning.torque.steeringAngleDeadzoneDeg, 0.0)
+    # Measured steerRatio (15.86) and EPS_SCALE (54)
+    self.assertAlmostEqual(CP.steerRatio, 15.86, places=2)
+    from opendbc.car.toyota.values import EPS_SCALE
+    self.assertEqual(CP.safetyConfigs[0].safetyParam & 0xff, EPS_SCALE[CAR.TOYOTA_PRIUS])
+    self.assertEqual(CP.safetyConfigs[0].safetyParam & 0xff, 54)
+    # Native TOYOTA_PRIUS_TSS2 torque parameters
+    self.assertAlmostEqual(CP.lateralTuning.torque.latAccelFactor, 1.9726, places=3)
+    self.assertAlmostEqual(CP.lateralTuning.torque.friction, 0.170968, places=4)
+    self.assertAlmostEqual(CP.maxLateralAccel, 1.9104, places=3)
+
+  def test_swapped_rack_keeps_sdsu_long(self):
+    CP = CarInterface.get_params(CAR.TOYOTA_PRIUS, self.sdsu_fp, self.eps_car_fw(self.TSS2_RACK_FW), False, False, False)
+    assert not CP.dashcamOnly
+    assert CP.flags & ToyotaFlags.SDSU.value
+    assert CP.openpilotLongitudinalControl
+
+  def test_good_sensor_prius_unchanged(self):
+    CP = CarInterface.get_params(CAR.TOYOTA_PRIUS, self.empty_fp, self.eps_car_fw(self.GOOD_EPS_FW), False, False, False)
+    assert not CP.dashcamOnly
+    self.assertAlmostEqual(CP.steerActuatorDelay, 0.12)
+    self.assertAlmostEqual(CP.lateralTuning.torque.steeringAngleDeadzoneDeg, 0.0)
+    # TSS-P rack keeps TSS-P torque tune (the TSS2 override must not leak)
+    self.assertAlmostEqual(CP.lateralTuning.torque.latAccelFactor, 1.60, places=2)
+    self.assertAlmostEqual(CP.lateralTuning.torque.friction, 0.151515, places=4)
+
+  def test_bad_sensor_prius_still_delayed(self):
+    # Original bad-angle-sensor behavior preserved for genuine 2016 cars
+    CP = CarInterface.get_params(CAR.TOYOTA_PRIUS, self.empty_fp, self.eps_car_fw(self.BAD_SENSOR_FW), False, False, False)
+    assert not CP.dashcamOnly
+    self.assertAlmostEqual(CP.steerActuatorDelay, 0.25)
+    self.assertAlmostEqual(CP.lateralTuning.torque.steeringAngleDeadzoneDeg, 0.2)
 
 
 class TestToyotaFingerprint(unittest.TestCase):
